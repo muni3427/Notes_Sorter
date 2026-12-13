@@ -1,0 +1,9 @@
+.wwebjs_auth/
+.wwebjs_cache/
+node_modules/
+.venv/
+state/
+WA_Inbox/
+Notes_Vault/
+__pycache__/
+*.pyc

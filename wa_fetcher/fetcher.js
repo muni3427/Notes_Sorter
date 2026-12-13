@@ -1,0 +1,436 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { Client, LocalAuth } = require('whatsapp-web.js');
+const qrcode = require('qrcode-terminal');
+
+const DEFAULT_LOOKBACK_SECONDS = 3 * 24 * 60 * 60; // 3 days
+const STATE_OVERLAP_SECONDS = 7200; // 2 hours
+const INITIAL_FETCH_LIMIT = 80;
+const MAX_FETCH_LIMIT = 1000;
+const DOWNLOAD_TIMEOUT_MS = 60000;
+const DOWNLOAD_SLEEP_MS = 500;
+const ALLOWED_EXT_REGEX = /\.(pdf|pptx|docx)$/i;
+
+const DEFAULT_STATE_FILE = path.resolve(__dirname, '../state/sync_state.json');
+const INBOX_DIR = path.resolve(__dirname, '../WA_Inbox');
+
+/**
+ * Sleeps for the specified duration in milliseconds.
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Parses CLI arguments: --global-cutoff <unix_seconds> and --state-file <path>.
+ * Supports both `--flag value` and `--flag=value`.
+ * @param {string[]} argv
+ * @returns {{ globalCutoff: number, stateFile: string }}
+ */
+function parseArgs(argv) {
+  let globalCutoff = Math.floor(Date.now() / 1000) - DEFAULT_LOOKBACK_SECONDS;
+  let stateFile = DEFAULT_STATE_FILE;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+
+    if (arg === '--global-cutoff' || arg.startsWith('--global-cutoff=')) {
+      const rawVal = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : argv[++i];
+      if (rawVal === undefined || rawVal === '') {
+        throw new Error('Missing value for --global-cutoff');
+      }
+      const parsed = Number(rawVal);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid --global-cutoff value: "${rawVal}"`);
+      }
+      globalCutoff = Math.floor(parsed);
+    } else if (arg === '--state-file' || arg.startsWith('--state-file=')) {
+      const rawPath = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : argv[++i];
+      if (!rawPath) {
+        throw new Error('Missing value for --state-file');
+      }
+      stateFile = path.resolve(rawPath);
+    }
+  }
+
+  return { globalCutoff, stateFile };
+}
+
+/**
+ * Loads per-chat last-seen timestamps from the state file if it exists.
+ * Supports either `{ "<chatId>": <ts> }` or `{ "chats": { "<chatId>": <ts> } }`.
+ * @param {string} stateFilePath
+ * @returns {Record<string, number>}
+ */
+function loadStateFile(stateFilePath) {
+  if (!fs.existsSync(stateFilePath)) {
+    return {};
+  }
+
+  const raw = fs.readFileSync(stateFilePath, 'utf8').trim();
+  if (!raw) {
+    return {};
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    console.warn(`[WARN] Failed to parse state file "${stateFilePath}": ${err.message}`);
+    return {};
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {};
+  }
+
+  const source =
+    parsed.chats && typeof parsed.chats === 'object' && !Array.isArray(parsed.chats)
+      ? parsed.chats
+      : parsed;
+
+  const result = {};
+  for (const [chatId, ts] of Object.entries(source)) {
+    if (typeof ts === 'number' && Number.isFinite(ts)) {
+      result[chatId] = ts;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Strips Windows-disallowed filename characters (\ / : * ? " < > |).
+ * @param {string} name
+ * @param {string} [fallback='unknown']
+ * @returns {string}
+ */
+function sanitizeName(name, fallback = 'unknown') {
+  const cleaned = String(name || '')
+    .replace(/[\\/:*?"<>|]/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+/**
+ * Fetches messages for a chat starting at limit 80 and doubling up to 1000
+ * while the oldest fetched message is still newer than chatCutoff.
+ * @param {import('whatsapp-web.js').Chat} chat
+ * @param {number} chatCutoff
+ * @returns {Promise<import('whatsapp-web.js').Message[]>}
+ */
+async function fetchMessagesForChat(chat, chatCutoff) {
+  let limit = INITIAL_FETCH_LIMIT;
+  let messages = [];
+
+  while (true) {
+    messages = await chat.fetchMessages({ limit });
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return [];
+    }
+
+    if (messages.length < limit || limit >= MAX_FETCH_LIMIT) {
+      break;
+    }
+
+    let oldestTs = Infinity;
+    for (const msg of messages) {
+      if (typeof msg.timestamp === 'number' && msg.timestamp < oldestTs) {
+        oldestTs = msg.timestamp;
+      }
+    }
+
+    if (oldestTs !== Infinity && oldestTs > chatCutoff) {
+      limit = Math.min(limit * 2, MAX_FETCH_LIMIT);
+    } else {
+      break;
+    }
+  }
+
+  return messages;
+}
+
+/**
+ * Wraps message.downloadMedia() with a timeout using Promise.race.
+ * @param {import('whatsapp-web.js').Message} msg
+ * @param {number} [timeoutMs=DOWNLOAD_TIMEOUT_MS]
+ * @returns {Promise<import('whatsapp-web.js').MessageMedia|undefined>}
+ */
+async function downloadMediaWithTimeout(msg, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+  let timerId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error(`Timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([msg.downloadMedia(), timeoutPromise]);
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
+/**
+ * Syncs eligible document attachments across chats into WA_Inbox.
+ * @param {import('whatsapp-web.js').Client} client
+ * @param {number} globalCutoff
+ * @param {Record<string, number>} perChatState
+ * @param {{ inboxDir?: string, sleepMs?: number, downloadTimeoutMs?: number }} [options]
+ * @returns {Promise<{ downloaded: number, expired: number, chats: Record<string, number> }>}
+ */
+async function syncChats(client, globalCutoff, perChatState, options = {}) {
+  const inboxDir = options.inboxDir || INBOX_DIR;
+  const sleepMs = options.sleepMs !== undefined ? options.sleepMs : DOWNLOAD_SLEEP_MS;
+  const downloadTimeoutMs =
+    options.downloadTimeoutMs !== undefined ? options.downloadTimeoutMs : DOWNLOAD_TIMEOUT_MS;
+
+  fs.mkdirSync(inboxDir, { recursive: true });
+
+  const chats = await client.getChats();
+  let downloaded = 0;
+  let expired = 0;
+  const chatTimestamps = {};
+
+  for (const chat of chats) {
+    const chatId = chat && chat.id && chat.id._serialized ? chat.id._serialized : '';
+    if (!chatId) {
+      continue;
+    }
+
+    const savedTs = Object.prototype.hasOwnProperty.call(perChatState, chatId)
+      ? perChatState[chatId]
+      : null;
+    const chatCutoff =
+      savedTs !== null && typeof savedTs === 'number' && Number.isFinite(savedTs)
+        ? savedTs - STATE_OVERLAP_SECONDS
+        : globalCutoff;
+
+    const chatTs = typeof chat.timestamp === 'number' ? chat.timestamp : 0;
+
+    if (chat.pinned) {
+      if (chatTs < chatCutoff) {
+        continue;
+      }
+    } else if (chatTs < globalCutoff) {
+      break;
+    }
+
+    if (chatTs < chatCutoff) {
+      continue;
+    }
+
+    const messages = await fetchMessagesForChat(chat, chatCutoff);
+
+    let newestTs = 0;
+    for (const msg of messages) {
+      if (typeof msg.timestamp === 'number' && msg.timestamp > newestTs) {
+        newestTs = msg.timestamp;
+      }
+    }
+    if (newestTs === 0 && chatTs > 0) {
+      newestTs = chatTs;
+    }
+    if (newestTs > 0) {
+      chatTimestamps[chatId] = newestTs;
+    }
+
+    const safeChat = sanitizeName(chat.name || chatId, 'unknown_chat');
+
+    for (const msg of messages) {
+      const rawFilename =
+        msg._data && typeof msg._data.filename === 'string' ? msg._data.filename.trim() : '';
+
+      if (
+        typeof msg.timestamp !== 'number' ||
+        msg.timestamp <= chatCutoff ||
+        !msg.hasMedia ||
+        msg.type !== 'document' ||
+        !ALLOWED_EXT_REGEX.test(rawFilename)
+      ) {
+        continue;
+      }
+
+      let media;
+      try {
+        media = await downloadMediaWithTimeout(msg, downloadTimeoutMs);
+      } catch (err) {
+        console.log(
+          `[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (${err && err.message ? err.message : err})`,
+        );
+        expired += 1;
+        continue;
+      }
+
+      if (!media || !media.data) {
+        console.log(`[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (media undefined)`);
+        expired += 1;
+        continue;
+      }
+
+      const safeFilename = sanitizeName(rawFilename, 'document');
+      const outputFilename = `${safeChat}__${msg.timestamp}__${safeFilename}`;
+      const outputPath = path.join(inboxDir, outputFilename);
+
+      fs.writeFileSync(outputPath, Buffer.from(media.data, 'base64'));
+      downloaded += 1;
+
+      if (sleepMs > 0) {
+        await sleep(sleepMs);
+      }
+    }
+  }
+
+  return {
+    downloaded,
+    expired,
+    chats: chatTimestamps,
+  };
+}
+
+/**
+ * Resolves a Chromium-based browser executable path for Puppeteer on Windows
+ * when Puppeteer's bundled Chrome executable is missing.
+ * @returns {string|undefined}
+ */
+function resolveExecutablePath() {
+  const envPath = process.env.PUPPETEER_EXECUTABLE_PATH;
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+
+  try {
+    const puppeteer = require('puppeteer');
+    const bundled = puppeteer.executablePath();
+    if (bundled && fs.existsSync(bundled)) {
+      return bundled;
+    }
+  } catch {
+    // Fall through to system browser checks
+  }
+
+  const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe')
+      : null,
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // Ignore permission errors on inaccessible paths
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Entry point: initializes WhatsApp Web client, executes sync on ready,
+ * logs FETCH_RESULT_JSON, destroys client in finally, and exits cleanly.
+ */
+async function main() {
+  let exitCode = 0;
+  let client = null;
+
+  try {
+    const { globalCutoff, stateFile } = parseArgs(process.argv.slice(2));
+    const perChatState = loadStateFile(stateFile);
+    const executablePath = resolveExecutablePath();
+
+    const puppeteerOpts = {
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    };
+    if (executablePath) {
+      puppeteerOpts.executablePath = executablePath;
+    }
+
+    client = new Client({
+      authStrategy: new LocalAuth({ dataPath: './.wwebjs_auth' }),
+      puppeteer: puppeteerOpts,
+    });
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve();
+      };
+
+      client.on('qr', (qr) => {
+        console.log('[QR] Scan QR code to authenticate:');
+        qrcode.generate(qr, { small: true });
+      });
+
+      client.on('authenticated', () => {
+        console.log('[AUTH] Client authenticated.');
+      });
+
+      client.on('auth_failure', (message) => {
+        finish(new Error(`Authentication failure: ${message}`));
+      });
+
+      client.on('disconnected', (reason) => {
+        finish(new Error(`Client disconnected: ${reason}`));
+      });
+
+      client.once('ready', async () => {
+        console.log('[READY] WhatsApp Web client is ready.');
+        try {
+          const result = await syncChats(client, globalCutoff, perChatState);
+          console.log(`FETCH_RESULT_JSON:${JSON.stringify(result)}`);
+          finish();
+        } catch (err) {
+          finish(err);
+        }
+      });
+
+      client.initialize().catch(finish);
+    });
+  } catch (err) {
+    console.error('[ERROR]', err && err.stack ? err.stack : err);
+    exitCode = 1;
+  } finally {
+    if (client) {
+      try {
+        await client.destroy();
+      } catch (destroyErr) {
+        console.error(
+          '[WARN] Error destroying client:',
+          destroyErr && destroyErr.message ? destroyErr.message : destroyErr,
+        );
+      }
+    }
+  }
+
+  process.exit(exitCode);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  parseArgs,
+  loadStateFile,
+  sanitizeName,
+  fetchMessagesForChat,
+  downloadMediaWithTimeout,
+  syncChats,
+  INBOX_DIR,
+  DEFAULT_STATE_FILE,
+};

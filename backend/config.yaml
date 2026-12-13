@@ -1,0 +1,47 @@
+inbox_dir: ../WA_Inbox
+vault_dir: ~/Desktop/Notes_Vault
+state_file: ../state/sync_state.json
+use_ai: true
+model: qwen3.5:4b
+allowed_extensions: [".pdf", ".pptx", ".docx"]
+confidence_threshold: 0.7
+snippet_max_chars: 1800
+min_text_chars: 30
+categories:
+  - Data_Structures
+  - Operating_Systems
+  - DBMS
+  - Mathematics
+  - Object_Oriented_Programming
+  - Circulars_Notices
+  - Hackathons_Events
+  - Exam_Schedules
+  - Needs_Review
+folder_map:
+  Hackathons_Events: Circulars_Notices/Hackathons_Events
+  Exam_Schedules: Circulars_Notices/Exam_Schedules
+courses:
+  BCS304: Data_Structures
+  BCSL305: Data_Structures
+  BMATCS301: Mathematics
+  BCS303: Operating_Systems
+  BCS403: DBMS
+  BCS306A: Object_Oriented_Programming
+filename_rules:
+  Data_Structures: ["dsa", "data structures", "data structure"]
+  Operating_Systems: ["operating systems", "operating system", "os"]
+  DBMS: ["dbms", "database", "sql", "normalization", "er diagram", "relational algebra"]
+  Mathematics: ["mathematics", "maths", "math", "discrete math", "linear algebra", "probability"]
+  Object_Oriented_Programming: ["oops", "oop", "c++", "cpp", "object oriented"]
+  Circulars_Notices: ["circular", "notice", "notification"]
+  Hackathons_Events: ["hackathon", "brochure", "workshop", "symposium", "fest"]
+  Exam_Schedules: ["exam", "timetable", "time table", "ia1", "ia2", "ia3", "cie", "see"]
+title_rules:
+  Data_Structures: ["data structures", "dsa", "binary tree", "linked list", "avl tree", "graph traversal"]
+  Operating_Systems: ["operating systems", "operating system", "process scheduling", "deadlock", "virtual memory", "semaphore"]
+  DBMS: ["database management", "dbms", "sql", "relational model", "er model", "normalization", "bcnf", "acid properties"]
+  Mathematics: ["mathematics", "discrete mathematics", "linear algebra", "probability", "graph theory", "eigenvalues"]
+  Object_Oriented_Programming: ["object oriented programming", "oops", "c++", "polymorphism", "inheritance", "encapsulation", "operator overloading", "virtual function"]
+  Circulars_Notices: ["circular", "office order", "notice", "kind attention", "hereby informed"]
+  Hackathons_Events: ["hackathon", "prize pool", "register now", "coding competition", "tech fest"]
+  Exam_Schedules: ["examination", "time table", "timetable", "internal assessment", "exam schedule", "seating arrangement"]
