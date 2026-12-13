@@ -1,10 +1,8 @@
 
 @echo off
-"C:\Python Projects\ai_sorter\.venv\Scripts\python.exe" "C:\Python Projects\ai_sorter\backend\sync_notes.py" %*
-if errorlevel 1 (
-    echo.
-    pause
-)
+"%~dp0.venv\Scripts\python.exe" "%~dp0backend\sync_notes.py" %*
+echo.
+pause
 if errorlevel 1 (
     echo.
     pause
