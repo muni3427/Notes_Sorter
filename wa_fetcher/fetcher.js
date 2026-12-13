@@ -194,6 +194,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
   const chats = await client.getChats();
   let downloaded = 0;
   let expired = 0;
+  let failed = 0;
   const chatTimestamps = {};
 
   for (const chat of chats) {
@@ -276,8 +277,16 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
       const outputFilename = `${safeChat}__${msg.timestamp}__${safeFilename}`;
       const outputPath = path.join(inboxDir, outputFilename);
 
-      fs.writeFileSync(outputPath, Buffer.from(media.data, 'base64'));
-      downloaded += 1;
+      try {
+        fs.writeFileSync(outputPath, Buffer.from(media.data, 'base64'));
+        downloaded += 1;
+      } catch (writeErr) {
+        console.log(
+          `[DOWNLOAD FAILED] ${rawFilename}: ${writeErr && writeErr.message ? writeErr.message : writeErr}`,
+        );
+        failed += 1;
+        continue;
+      }
 
       if (sleepMs > 0) {
         await sleep(sleepMs);
@@ -288,6 +297,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
   return {
     downloaded,
     expired,
+    failed,
     chats: chatTimestamps,
   };
 }
@@ -337,6 +347,83 @@ function resolveExecutablePath() {
 }
 
 /**
+ * Maps known Puppeteer/WhatsApp errors to user-friendly messages and exit codes.
+ * Exit codes: 2 = offline/network, 3 = browser missing, 4 = auth/logout, 5 = browser crash, 1 = other.
+ * @param {unknown} err
+ * @returns {{ code: number, tag: string, message: string, hint: string }}
+ */
+function classifyFetcherError(err) {
+  const raw = err && err.message ? String(err.message) : String(err || 'Unknown error');
+  const upper = raw.toUpperCase();
+
+  const networkMarkers = [
+    'ERR_INTERNET_DISCONNECTED',
+    'ERR_NAME_NOT_RESOLVED',
+    'ERR_CONNECTION_TIMED_OUT',
+    'ERR_CONNECTION_REFUSED',
+    'ERR_CONNECTION_RESET',
+    'ERR_NETWORK_CHANGED',
+    'ERR_PROXY_CONNECTION_FAILED',
+    'ERR_TIMED_OUT',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ETIMEDOUT',
+  ];
+  if (networkMarkers.some((m) => upper.includes(m))) {
+    return {
+      code: 2,
+      tag: '[OFFLINE]',
+      message: 'No internet connection or WhatsApp Web is unreachable.',
+      hint: 'Check your Wi-Fi, VPN, or proxy settings (try opening https://web.whatsapp.com/ in Edge) and run sync_notes.bat again.',
+    };
+  }
+
+  if (upper.includes('NO CHROME OR MICROSOFT EDGE EXECUTABLE FOUND')) {
+    return {
+      code: 3,
+      tag: '[BROWSER MISSING]',
+      message: 'Chrome or Microsoft Edge was not found on this PC.',
+      hint: 'Install Google Chrome or Microsoft Edge, or set PUPPETEER_EXECUTABLE_PATH.',
+    };
+  }
+
+  if (
+    upper.includes('AUTHENTICATION FAILURE') ||
+    upper.includes('LOGOUT') ||
+    upper.includes('CONFLICT')
+  ) {
+    return {
+      code: 4,
+      tag: '[AUTH ERROR]',
+      message: 'WhatsApp session was logged out or authentication failed.',
+      hint: 'Re-run sync_notes.bat to scan the QR code again (if it keeps failing, delete the .wwebjs_auth folder).',
+    };
+  }
+
+  if (
+    upper.includes('TARGET CLOSED') ||
+    upper.includes('SESSION CLOSED') ||
+    upper.includes('PROTOCOL ERROR') ||
+    upper.includes('BROWSER HAS DISCONNECTED')
+  ) {
+    return {
+      code: 5,
+      tag: '[BROWSER ERROR]',
+      message: 'The background browser closed unexpectedly while connecting to WhatsApp Web.',
+      hint: 'Close any stuck Edge/Chrome background processes and run sync_notes.bat again.',
+    };
+  }
+
+  return {
+    code: 1,
+    tag: '[ERROR]',
+    message: raw,
+    hint: '',
+  };
+}
+
+/**
  * Entry point: initializes WhatsApp Web client, executes sync on ready,
  * logs FETCH_RESULT_JSON, destroys client in finally, and exits cleanly.
  */
@@ -348,14 +435,15 @@ async function main() {
     const { globalCutoff, stateFile } = parseArgs(process.argv.slice(2));
     const perChatState = loadStateFile(stateFile);
     const executablePath = resolveExecutablePath();
+    if (!executablePath) {
+      throw new Error('No Chrome or Microsoft Edge executable found.');
+    }
 
     const puppeteerOpts = {
       headless: true,
       args: ['--no-sandbox', '--disable-setuid-sandbox'],
+      executablePath,
     };
-    if (executablePath) {
-      puppeteerOpts.executablePath = executablePath;
-    }
 
     client = new Client({
       authStrategy: new LocalAuth({ dataPath: './.wwebjs_auth' }),
@@ -389,9 +477,26 @@ async function main() {
       });
 
       client.once('ready', async () => {
-        console.log('[READY] WhatsApp Web client is ready.');
+        console.log('[READY] WhatsApp Web client is ready. Checking chats...');
         try {
           const result = await syncChats(client, globalCutoff, perChatState);
+          if (result.downloaded === 0 && result.expired === 0 && result.failed === 0) {
+            console.log(
+              '[SYNC] No new documents (.pdf, .pptx, .docx) found in WhatsApp chats since last sync.',
+            );
+          } else {
+            if (result.downloaded > 0) {
+              console.log(`[SYNC] Downloaded ${result.downloaded} new file(s) to WA_Inbox.`);
+            }
+            if (result.expired > 0) {
+              console.log(
+                `[WARN] ${result.expired} file(s) could not be downloaded (media expired on WhatsApp or timed out).`,
+              );
+            }
+            if (result.failed > 0) {
+              console.log(`[WARN] ${result.failed} file(s) failed to save to disk.`);
+            }
+          }
           console.log(`FETCH_RESULT_JSON:${JSON.stringify(result)}`);
           finish();
         } catch (err) {
@@ -402,8 +507,12 @@ async function main() {
       client.initialize().catch(finish);
     });
   } catch (err) {
-    console.error('[ERROR]', err && err.stack ? err.stack : err);
-    exitCode = 1;
+    const info = classifyFetcherError(err);
+    console.error(`${info.tag} ${info.message}`);
+    if (info.hint) {
+      console.error(`[HINT] ${info.hint}`);
+    }
+    exitCode = info.code;
   } finally {
     if (client) {
       try {
@@ -431,6 +540,7 @@ module.exports = {
   fetchMessagesForChat,
   downloadMediaWithTimeout,
   syncChats,
+  classifyFetcherError,
   INBOX_DIR,
   DEFAULT_STATE_FILE,
 };

@@ -331,6 +331,7 @@ def process_inbox(cfg: AppConfig) -> dict[str, int]:
     }
 
     if not cfg.inbox_dir.exists():
+        print("[INFO] WA_Inbox folder does not exist yet — no new files to sort.")
         dedupe_vault(cfg, apply=True)
         logger.rebuild_xlsx()
         return counts
@@ -341,6 +342,7 @@ def process_inbox(cfg: AppConfig) -> dict[str, int]:
     )
 
     if not files:
+        print("[INFO] WA_Inbox is empty — no new files to sort.")
         dedupe_vault(cfg, apply=True)
         logger.rebuild_xlsx()
         return counts

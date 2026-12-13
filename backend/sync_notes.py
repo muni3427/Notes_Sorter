@@ -38,6 +38,32 @@ def _save_sync_state(state_file: Path, merged_chats: dict[str, int]) -> None:
     )
 
 
+def _count_inbox_files(inbox_dir: Path, allowed_extensions: list[str]) -> int:
+    if not inbox_dir.exists():
+        return 0
+    allowed = {ext.lower() for ext in allowed_extensions}
+    return sum(1 for p in inbox_dir.iterdir() if p.is_file() and p.suffix.lower() in allowed)
+
+
+def _print_sort_notes(summary: dict[str, int], downloaded: int = 0, expired: int = 0, failed: int = 0) -> None:
+    if expired > 0:
+        print(f"[NOTE] {expired} file(s) could not be downloaded (media expired on WhatsApp or timed out).")
+    if failed > 0:
+        print(f"[NOTE] {failed} file(s) failed to save to WA_Inbox.")
+    if summary.get("needs_review", 0) > 0:
+        print(f"[NOTE] {summary['needs_review']} file(s) moved to Needs_Review — check Desktop\\Notes_Vault\\Needs_Review.")
+    if summary.get("errors", 0) > 0:
+        print(f"[WARN] {summary['errors']} file(s) had errors during sorting (check if notes_log.xlsx is open in Excel).")
+    if downloaded == 0 and expired == 0 and failed == 0 and summary.get("sorted", 0) == 0 and summary.get("duplicates", 0) == 0:
+        print("[SYNC DONE] Everything is up to date — no new WhatsApp documents or pending files.")
+    else:
+        print(
+            f"[SYNC DONE] downloaded={downloaded}, expired={expired}, failed={failed}, "
+            f"sorted={summary['sorted']}, duplicates={summary['duplicates']}, "
+            f"needs_review={summary['needs_review']}, errors={summary['errors']}"
+        )
+
+
 def run_sync() -> int:
     cfg_path = Path(__file__).resolve().parent / "config.yaml"
     cfg = load_config(cfg_path)
@@ -79,7 +105,21 @@ def run_sync() -> int:
 
     return_code = proc.wait()
     if return_code != 0:
-        print(f"[ERROR] Fetcher exited with code {return_code}")
+        reason_map = {
+            2: "WhatsApp sync stopped: no internet connection or WhatsApp Web unreachable.",
+            3: "WhatsApp sync stopped: Chrome or Microsoft Edge was not found.",
+            4: "WhatsApp sync stopped: WhatsApp session logged out or authentication failed.",
+            5: "WhatsApp sync stopped: browser closed unexpectedly.",
+        }
+        print(f"[SYNC STOPPED] {reason_map.get(return_code, f'Fetcher exited with code {return_code}.')}")
+
+        pending = _count_inbox_files(cfg.inbox_dir, cfg.allowed_extensions)
+        if pending > 0:
+            print(f"[INFO] Found {pending} previously downloaded file(s) in WA_Inbox. Sorting them offline...")
+            summary = process_inbox(cfg)
+            _print_sort_notes(summary)
+        else:
+            print("[INFO] No pending files in WA_Inbox to sort.")
         return return_code
 
     if fetch_result and isinstance(fetch_result.get("chats"), dict):
@@ -91,14 +131,11 @@ def run_sync() -> int:
 
     downloaded = fetch_result.get("downloaded", 0) if fetch_result else 0
     expired = fetch_result.get("expired", 0) if fetch_result else 0
-    print(f"[SYNC] Fetch complete (downloaded={downloaded}, expired={expired}). Starting sorter...")
+    failed = fetch_result.get("failed", 0) if fetch_result else 0
+    print(f"[SYNC] Fetch complete (downloaded={downloaded}, expired={expired}, failed={failed}). Starting sorter...")
 
     summary = process_inbox(cfg)
-    print(
-        f"[SYNC DONE] downloaded={downloaded}, expired={expired}, "
-        f"sorted={summary['sorted']}, duplicates={summary['duplicates']}, "
-        f"needs_review={summary['needs_review']}, errors={summary['errors']}"
-    )
+    _print_sort_notes(summary, downloaded=downloaded, expired=expired, failed=failed)
     return 0
 
 

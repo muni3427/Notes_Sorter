@@ -112,6 +112,10 @@ if "%USE_AI%"=="true" (
 (
     echo @echo off
     echo "%~dp0.venv\Scripts\python.exe" "%~dp0backend\sync_notes.py" %%*
+    echo if errorlevel 1 ^(
+    echo     echo.
+    echo     pause
+    echo ^)
 ) > "%~dp0sync_notes.bat"
 
 powershell -NoProfile -Command "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item -Force '%~dp0sync_notes.bat' (Join-Path $d 'sync_notes.bat'); Write-Host ('[OK] Desktop launcher created at ' + (Join-Path $d 'sync_notes.bat'))"
