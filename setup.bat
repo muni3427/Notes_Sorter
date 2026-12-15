@@ -25,11 +25,10 @@ if errorlevel 1 (
     echo [OK] Node.js is installed.
 )
 
-:: 3. Check / Install Ollama
+:: 3. Check Ollama (assumed already installed with a local model)
 where ollama >nul 2>&1
 if errorlevel 1 (
-    echo [SETUP] Ollama not found. Installing via winget...
-    winget install -e --id Ollama.Ollama --accept-source-agreements --accept-package-agreements
+    echo [WARN] Ollama not found in PATH. Install Ollama and pull a model first, or choose Rules-Only below.
 ) else (
     echo [OK] Ollama is installed.
 )
@@ -69,10 +68,17 @@ echo.
 echo ============================================
 echo   AI Sorter - Choose Your AI Model
 echo   (Detected Laptop RAM: %TOTAL_RAM% GB)
+echo   (Assumes Ollama and your model are already installed)
 echo ============================================
+where ollama >nul 2>&1
+if not errorlevel 1 (
+    echo Installed Ollama models:
+    ollama list
+    echo.
+)
 echo   [1] qwen2.5:1.5b  - Lightweight (~1 GB RAM)  [Best for 8 GB RAM / laggy laptops]
 echo   [2] qwen3.5:4b    - Balanced    (~3 GB RAM)  [Recommended for 16 GB+ RAM]
-echo   [3] Custom        - Enter any Ollama model name (e.g. qwen2.5:3b, llama3.2:3b)
+echo   [3] Custom        - Enter any installed Ollama model name (e.g. qwen2.5:3b, llama3.2:3b)
 echo   [4] Rules-Only    - No AI       (0 GB RAM)   [Best for 4 GB RAM or slowest laptops]
 echo.
 set "MODEL_CHOICE="
@@ -98,10 +104,14 @@ if "%MODEL_CHOICE%"=="1" (
 if "%USE_AI%"=="true" (
     where ollama >nul 2>&1
     if errorlevel 1 (
-        echo [WARN] Ollama not found in PATH yet. Please reopen terminal and run: ollama pull %CHOSEN_MODEL%
+        echo [WARN] Ollama not found in PATH. Make sure Ollama is installed and has %CHOSEN_MODEL%.
     ) else (
-        echo [SETUP] Pulling Ollama model %CHOSEN_MODEL%...
-        ollama pull %CHOSEN_MODEL%
+        ollama list | findstr /I /C:"%CHOSEN_MODEL%" >nul 2>&1
+        if errorlevel 1 (
+            echo [WARN] %CHOSEN_MODEL% was not found in "ollama list". Run: ollama pull %CHOSEN_MODEL%
+        ) else (
+            echo [OK] Model %CHOSEN_MODEL% is already installed.
+        )
     )
 )
 

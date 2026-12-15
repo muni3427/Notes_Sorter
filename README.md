@@ -10,20 +10,28 @@ Automatically downloads `.pdf`, `.pptx`, and `.docx` documents from WhatsApp Web
 
 ## Setup (Windows)
 
-1. Clone the repository:
+1. Install **Ollama** (from [ollama.com](https://ollama.com)) and pull a local model in a terminal (no Ollama account is needed — you can skip any sign-in prompt in the app):
    ```powershell
-   git clone <your-repo-url>
-   cd ai_sorter
+   ollama pull qwen3.5:4b    # Recommended for 16 GB+ RAM
+   # or:
+   ollama pull qwen2.5:1.5b  # Lightweight for 8 GB RAM / slower laptops
+   ```
+   *(Skip this step if you want **Rules-Only** mode with no AI.)*
+
+2. Clone the repository:
+   ```powershell
+   git clone https://github.com/muni3427/Notes_Sorter.git
+   cd Notes_Sorter
    ```
 
-2. Run `setup.bat`:
+3. Run `setup.bat`:
    ```powershell
    .\setup.bat
    ```
    This will:
-   - Install **Python**, **Node.js**, and **Ollama** (via `winget`) if missing.
+   - Install **Python** and **Node.js** (via `winget`) if missing.
    - Create `.venv` and install Python & Node.js dependencies.
-   - Let you choose your AI model (`qwen2.5:1.5b`, `qwen3.5:4b`, custom, or Rules-Only).
+   - Show your installed Ollama models, let you choose one (or Rules-Only), and update `backend/config.yaml`.
    - Create `sync_notes.bat` on your Desktop.
 
 ## Usage
