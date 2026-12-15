@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,11 +33,47 @@ def _load_sync_state(state_file: Path) -> dict[str, int]:
 
 
 def _save_sync_state(state_file: Path, merged_chats: dict[str, int]) -> None:
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(
-        json.dumps({"chats": merged_chats}, indent=2),
-        encoding="utf-8",
-    )
+    tmp_path = state_file.with_name(f"{state_file.name}.tmp")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(
+            json.dumps({"chats": merged_chats}, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(str(tmp_path), str(state_file))
+    except OSError as exc:
+        print(f"[WARN] Failed to save sync state ({state_file}): {exc}")
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def _check_prerequisites(cfg: object, project_root: Path, fetcher_script: Path) -> bool:
+    if not shutil.which("node"):
+        print("[ERROR] Node.js was not found in PATH.")
+        print("[HINT] Install Node.js LTS and run setup.bat again.")
+        return False
+
+    if not fetcher_script.exists():
+        print(f"[ERROR] Fetcher script not found: {fetcher_script}")
+        return False
+
+    node_modules = project_root / "wa_fetcher" / "node_modules"
+    if not node_modules.exists():
+        print(f"[ERROR] WhatsApp fetcher dependencies not installed: {node_modules}")
+        print("[HINT] Run setup.bat (or run 'npm install' inside wa_fetcher) first.")
+        return False
+
+    try:
+        cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
+        cfg.vault_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"[ERROR] Cannot access or create required folders: {exc}")
+        return False
+
+    return True
 
 
 def _count_inbox_files(inbox_dir: Path, allowed_extensions: list[str]) -> int:
@@ -66,15 +104,19 @@ def _print_sort_notes(summary: dict[str, int], downloaded: int = 0, expired: int
 
 def run_sync() -> int:
     cfg_path = Path(__file__).resolve().parent / "config.yaml"
-    cfg = load_config(cfg_path)
-    ensure_vault_structure(cfg)
+    try:
+        cfg = load_config(cfg_path)
+    except Exception as exc:
+        print(f"[ERROR] Failed to load configuration ({cfg_path}): {exc}")
+        return 1
 
     project_root = Path(__file__).resolve().parent.parent
     fetcher_script = project_root / "wa_fetcher" / "fetcher.js"
 
-    if not fetcher_script.exists():
-        print(f"[ERROR] Fetcher script not found: {fetcher_script}")
+    if not _check_prerequisites(cfg, project_root, fetcher_script):
         return 1
+
+    ensure_vault_structure(cfg)
 
     cmd = ["node", str(fetcher_script), "--state-file", str(cfg.state_file)]
     print(f"[SYNC] Starting WhatsApp fetcher -> {cfg.inbox_dir}")

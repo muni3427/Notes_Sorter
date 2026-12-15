@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +13,6 @@ LOG_COLUMNS = [
     "Source Chat",
     "Category",
     "Doc Type",
-    "Original Name",
-    "New Filename",
-    "Final Path",
-    "Summary",
-    "SHA-256",
-    "Model Category",
     "Confidence",
     "Source",
 ]
@@ -29,6 +24,25 @@ class NotesLogger:
     def __init__(self, vault_dir: Path) -> None:
         self.vault_dir = Path(vault_dir)
         self.xlsx_path = self.vault_dir / "notes_log.xlsx"
+        self.hash_index_path = self.vault_dir / ".notes_hashes.json"
+
+    def _load_index_hashes(self) -> set[str]:
+        if not self.hash_index_path.exists():
+            return set()
+        try:
+            data = json.loads(self.hash_index_path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return {str(h).strip() for h in data if str(h).strip()}
+        except Exception:
+            pass
+        return set()
+
+    def _save_index_hashes(self, hashes: set[str]) -> None:
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        self.hash_index_path.write_text(
+            json.dumps(sorted(h for h in hashes if h), indent=2),
+            encoding="utf-8",
+        )
 
     def _style_and_save(self, wb: openpyxl.Workbook, ws: Any) -> None:
         """Apply bold header, frozen top row, auto-fit column widths (max 60), and save."""
@@ -68,6 +82,15 @@ class NotesLogger:
                         if existing_headers[c - 1]
                     }
                     old_rows.append(row_dict)
+                # Preserve any SHA-256 hashes from older log format before migrating columns
+                migrated_hashes = {
+                    str(r.get("SHA-256") or "").strip()
+                    for r in old_rows
+                    if str(r.get("SHA-256") or "").strip()
+                }
+                if migrated_hashes:
+                    existing_hashes = self._load_index_hashes()
+                    self._save_index_hashes(existing_hashes | migrated_hashes)
                 wb = openpyxl.Workbook()
                 ws = wb.active
                 ws.title = "Notes Log"
@@ -112,12 +135,22 @@ class NotesLogger:
         self._style_and_save(wb, ws)
 
     def load_hashes(self) -> set[str]:
-        """Return the set of SHA-256 values already logged in notes_log.xlsx."""
-        rows = self.read_all_rows()
-        return {row["SHA-256"].strip() for row in rows if row.get("SHA-256", "").strip()}
+        """Return the set of SHA-256 values already logged."""
+        hashes = self._load_index_hashes()
+        for row in self.read_all_rows():
+            sha = row.get("SHA-256", "").strip()
+            if sha:
+                hashes.add(sha)
+        return hashes
 
     def append_row(self, row_dict: dict[str, Any]) -> None:
-        """Append one row to notes_log.xlsx and save with formatting."""
+        """Append one row to notes_log.xlsx, record SHA-256 internally, and save."""
+        sha = str(row_dict.get("SHA-256") or "").strip()
+        if sha:
+            hashes = self._load_index_hashes()
+            if sha not in hashes:
+                hashes.add(sha)
+                self._save_index_hashes(hashes)
         wb, ws = self._load_or_create_workbook()
         ws.append([row_dict.get(col, "") for col in LOG_COLUMNS])
         self._style_and_save(wb, ws)

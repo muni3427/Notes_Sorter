@@ -183,7 +183,11 @@ def dedupe_vault(cfg: AppConfig, apply: bool = False) -> dict[str, int]:
 
     groups: dict[str, list[Path]] = {}
     for fp in files:
-        sha = compute_sha256(fp)
+        try:
+            sha = compute_sha256(fp)
+        except (PermissionError, OSError) as exc:
+            print(f"[WARN] Skipped locked/inaccessible file during dedupe: {fp.relative_to(cfg.vault_dir)} ({exc})")
+            continue
         groups.setdefault(sha, []).append(fp)
 
     duplicates_found = 0
@@ -204,9 +208,12 @@ def dedupe_vault(cfg: AppConfig, apply: bool = False) -> dict[str, int]:
         for dup in ordered[1:]:
             duplicates_found += 1
             if apply:
-                dup.unlink()
-                deleted += 1
-                print(f"[DEDUPE DELETED] {dup.relative_to(cfg.vault_dir)} (kept {kept.relative_to(cfg.vault_dir)})")
+                try:
+                    dup.unlink()
+                    deleted += 1
+                    print(f"[DEDUPE DELETED] {dup.relative_to(cfg.vault_dir)} (kept {kept.relative_to(cfg.vault_dir)})")
+                except (PermissionError, OSError) as exc:
+                    print(f"[WARN] Could not delete locked duplicate {dup.relative_to(cfg.vault_dir)}: {exc}")
             else:
                 print(f"[DRY-RUN DELETE] {dup.relative_to(cfg.vault_dir)} (would keep {kept.relative_to(cfg.vault_dir)})")
 
@@ -353,6 +360,31 @@ def process_inbox(cfg: AppConfig) -> dict[str, int]:
     try:
         for file_path in files:
             try:
+                if file_path.stat().st_size == 0:
+                    chat, msg_ts, original_name = parse_transit_name(file_path)
+                    msg_time_str = datetime.fromtimestamp(msg_ts).strftime("%Y-%m-%d %H:%M:%S")
+                    safe_name = _sanitize_original_filename(original_name, file_path.suffix.lower())
+                    rel_dir = _category_rel_dir(cfg, "Needs_Review")
+                    target_dir = cfg.vault_dir / rel_dir
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    target_path = _resolve_unique_path(target_dir, safe_name)
+                    shutil.move(str(file_path), str(target_path))
+                    logger.append_row(
+                        {
+                            "Sync Date": sync_date_str,
+                            "Message Time": msg_time_str,
+                            "Source Chat": chat,
+                            "Category": "Needs_Review",
+                            "Doc Type": "Invalid_Download",
+                            "Confidence": "0.00",
+                            "Source": "rule",
+                        }
+                    )
+                    counts["sorted"] += 1
+                    counts["needs_review"] += 1
+                    print(f"[NEEDS REVIEW] {original_name} -> {rel_dir.as_posix()}/{target_path.name} (empty 0-byte file)")
+                    continue
+
                 file_hash = compute_sha256(file_path)
 
                 if file_hash in known_hashes:

@@ -11,7 +11,25 @@ const INITIAL_FETCH_LIMIT = 80;
 const MAX_FETCH_LIMIT = 1000;
 const DOWNLOAD_TIMEOUT_MS = 60000;
 const DOWNLOAD_SLEEP_MS = 500;
+const READY_SYNC_WAIT_MS = 30000;
 const ALLOWED_EXT_REGEX = /\.(pdf|pptx|docx)$/i;
+
+/**
+ * Formats a Unix timestamp (seconds) as local YYYY-MM-DD HH:MM:SS.
+ * @param {number} unixSeconds
+ * @returns {string}
+ */
+function formatLocalTs(unixSeconds) {
+  if (!unixSeconds || !Number.isFinite(unixSeconds)) {
+    return 'unknown';
+  }
+  const d = new Date(unixSeconds * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  );
+}
 
 const DEFAULT_STATE_FILE = path.resolve(__dirname, '../state/sync_state.json');
 const INBOX_DIR = path.resolve(__dirname, '../WA_Inbox');
@@ -195,6 +213,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
   let downloaded = 0;
   let expired = 0;
   let failed = 0;
+  let checkedChats = 0;
   const chatTimestamps = {};
 
   for (const chat of chats) {
@@ -218,13 +237,14 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
         continue;
       }
     } else if (chatTs < globalCutoff) {
-      break;
+      continue;
     }
 
     if (chatTs < chatCutoff) {
       continue;
     }
 
+    checkedChats += 1;
     const messages = await fetchMessagesForChat(chat, chatCutoff);
 
     let newestTs = 0;
@@ -241,6 +261,8 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
     }
 
     const safeChat = sanitizeName(chat.name || chatId, 'unknown_chat');
+    let chatDownloaded = 0;
+    let chatExpired = 0;
 
     for (const msg of messages) {
       const rawFilename =
@@ -264,12 +286,14 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
           `[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (${err && err.message ? err.message : err})`,
         );
         expired += 1;
+        chatExpired += 1;
         continue;
       }
 
       if (!media || !media.data) {
         console.log(`[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (media undefined)`);
         expired += 1;
+        chatExpired += 1;
         continue;
       }
 
@@ -280,6 +304,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
       try {
         fs.writeFileSync(outputPath, Buffer.from(media.data, 'base64'));
         downloaded += 1;
+        chatDownloaded += 1;
       } catch (writeErr) {
         console.log(
           `[DOWNLOAD FAILED] ${rawFilename}: ${writeErr && writeErr.message ? writeErr.message : writeErr}`,
@@ -292,7 +317,15 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
         await sleep(sleepMs);
       }
     }
+
+    if (chatDownloaded > 0 || chatExpired > 0) {
+      console.log(
+        `[CHAT] ${safeChat} (from ${formatLocalTs(chatCutoff)}, newest ${formatLocalTs(newestTs)}): downloaded=${chatDownloaded}, expired=${chatExpired}`,
+      );
+    }
   }
+
+  console.log(`[SYNC] Checked ${checkedChats} active chat(s).`);
 
   return {
     downloaded,
@@ -477,8 +510,14 @@ async function main() {
       });
 
       client.once('ready', async () => {
-        console.log('[READY] WhatsApp Web client is ready. Checking chats...');
+        console.log(
+          `[READY] WhatsApp Web client is ready. Waiting ${READY_SYNC_WAIT_MS / 1000}s for chats to sync...`,
+        );
         try {
+          await sleep(READY_SYNC_WAIT_MS);
+          console.log(
+            `[SYNC] Scanning chats (new chats from ${formatLocalTs(globalCutoff)}, known chats from saved_time - 2h)...`,
+          );
           const result = await syncChats(client, globalCutoff, perChatState);
           if (result.downloaded === 0 && result.expired === 0 && result.failed === 0) {
             console.log(
