@@ -256,13 +256,12 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
     if (newestTs === 0 && chatTs > 0) {
       newestTs = chatTs;
     }
-    if (newestTs > 0) {
-      chatTimestamps[chatId] = newestTs;
-    }
 
     const safeChat = sanitizeName(chat.name || chatId, 'unknown_chat');
     let chatDownloaded = 0;
     let chatExpired = 0;
+    let chatFailed = 0;
+    let earliestFailureTs = Infinity;
 
     for (const msg of messages) {
       const rawFilename =
@@ -287,6 +286,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
         );
         expired += 1;
         chatExpired += 1;
+        if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
         continue;
       }
 
@@ -294,6 +294,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
         console.log(`[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (media undefined)`);
         expired += 1;
         chatExpired += 1;
+        if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
         continue;
       }
 
@@ -310,6 +311,8 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
           `[DOWNLOAD FAILED] ${rawFilename}: ${writeErr && writeErr.message ? writeErr.message : writeErr}`,
         );
         failed += 1;
+        chatFailed += 1;
+        if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
         continue;
       }
 
@@ -318,9 +321,24 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
       }
     }
 
-    if (chatDownloaded > 0 || chatExpired > 0) {
+    if (chatExpired === 0 && chatFailed === 0) {
+      if (newestTs > 0) {
+        chatTimestamps[chatId] = newestTs;
+      }
+    } else {
+      const safeCheckpoint =
+        earliestFailureTs !== Infinity ? Math.max(0, earliestFailureTs - 1) : 0;
+      if (safeCheckpoint > (savedTs || 0)) {
+        chatTimestamps[chatId] = safeCheckpoint;
+      }
       console.log(
-        `[CHAT] ${safeChat} (from ${formatLocalTs(chatCutoff)}, newest ${formatLocalTs(newestTs)}): downloaded=${chatDownloaded}, expired=${chatExpired}`,
+        `[WARN] ${safeChat}: keeping checkpoint before failed/expired download so it can retry next run.`,
+      );
+    }
+
+    if (chatDownloaded > 0 || chatExpired > 0 || chatFailed > 0) {
+      console.log(
+        `[CHAT] ${safeChat} (from ${formatLocalTs(chatCutoff)}, newest ${formatLocalTs(newestTs)}): downloaded=${chatDownloaded}, expired=${chatExpired}, failed=${chatFailed}`,
       );
     }
   }

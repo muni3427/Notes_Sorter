@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -102,6 +103,55 @@ def _print_sort_notes(summary: dict[str, int], downloaded: int = 0, expired: int
         )
 
 
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _acquire_sync_lock(lock_file: Path) -> bool:
+    if lock_file.exists():
+        try:
+            raw = lock_file.read_text(encoding="utf-8").strip()
+            existing_pid = int(raw)
+            if existing_pid != os.getpid() and _is_pid_running(existing_pid):
+                return False
+        except (ValueError, OSError):
+            pass
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.write_text(str(os.getpid()), encoding="utf-8")
+        return True
+    except OSError as exc:
+        print(f"[WARN] Could not create lock file ({lock_file}): {exc}")
+        return True
+
+
+def _release_sync_lock(lock_file: Path) -> None:
+    try:
+        if lock_file.exists():
+            lock_file.unlink()
+    except OSError:
+        pass
+
+
 def run_sync() -> int:
     cfg_path = Path(__file__).resolve().parent / "config.yaml"
     try:
@@ -116,6 +166,18 @@ def run_sync() -> int:
     if not _check_prerequisites(cfg, project_root, fetcher_script):
         return 1
 
+    lock_file = cfg.state_file.parent / "sync.lock"
+    if not _acquire_sync_lock(lock_file):
+        print("[WARN] Another sync is already running. Wait for it to finish and try again.")
+        return 1
+
+    try:
+        return _run_sync_locked(cfg, project_root, fetcher_script)
+    finally:
+        _release_sync_lock(lock_file)
+
+
+def _run_sync_locked(cfg: object, project_root: Path, fetcher_script: Path) -> int:
     ensure_vault_structure(cfg)
 
     cmd = ["node", str(fetcher_script), "--state-file", str(cfg.state_file)]
