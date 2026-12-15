@@ -11,11 +11,11 @@ import yaml
 from pydantic import BaseModel, Field
 
 try:
-    from .classifier import ClassResult, classify_document, unload_model
+    from .classifier import ClassResult, check_ollama_ready, classify_document, unload_model
     from .extractor import compute_sha256, extract_snippet, parse_transit_name
     from .logger import NotesLogger
 except ImportError:
-    from classifier import ClassResult, classify_document, unload_model
+    from classifier import ClassResult, check_ollama_ready, classify_document, unload_model
     from extractor import compute_sha256, extract_snippet, parse_transit_name
     from logger import NotesLogger
 
@@ -353,6 +353,25 @@ def process_inbox(cfg: AppConfig) -> dict[str, int]:
         dedupe_vault(cfg, apply=True)
         logger.rebuild_xlsx()
         return counts
+
+    if not logger.is_writable():
+        print(
+            f"[ERROR] notes_log.xlsx is currently open in Excel. "
+            f"Close Excel and re-run — leaving {len(files)} file(s) in WA_Inbox."
+        )
+        counts["errors"] += 1
+        return counts
+
+    if getattr(cfg, "use_ai", True):
+        ollama_ok, ollama_reason = check_ollama_ready(cfg.model)
+        if not ollama_ok:
+            print(f"[ERROR] {ollama_reason}")
+            print(
+                f"[HINT] Start Ollama and run 'ollama pull {cfg.model}' "
+                f"(or set use_ai: false in backend/config.yaml). Leaving {len(files)} file(s) in WA_Inbox."
+            )
+            counts["errors"] += 1
+            return counts
 
     sync_date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     used_ai = False

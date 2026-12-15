@@ -50,6 +50,31 @@ def unload_model(model: str) -> None:
         pass
 
 
+def check_ollama_ready(model: str) -> tuple[bool, str]:
+    """Verify Ollama is reachable and the configured model is installed locally."""
+    try:
+        listing = ollama.list()
+    except Exception as exc:
+        return False, f"Ollama is not reachable ({exc})."
+
+    raw_models = getattr(listing, "models", None)
+    if raw_models is None and isinstance(listing, dict):
+        raw_models = listing.get("models", [])
+    names: set[str] = set()
+    for item in raw_models or []:
+        name = getattr(item, "model", None) or (item.get("model") if isinstance(item, dict) else None) or (item.get("name") if isinstance(item, dict) else None)
+        if name:
+            names.add(str(name).strip().lower())
+
+    target = model.strip().lower()
+    if target in names or (":" not in target and f"{target}:latest" in names):
+        return True, ""
+    if any(n.split(":", 1)[0] == target for n in names if ":" not in target):
+        return True, ""
+
+    return False, f"Ollama model '{model}' is not installed locally."
+
+
 def _phrase_pattern(phrase: str) -> re.Pattern[str]:
     """Compile a case-insensitive word-boundary pattern allowing spaces/hyphens/underscores."""
     tokens = [re.escape(tok) for tok in re.split(r"[\s_-]+", phrase.strip()) if tok]
@@ -71,20 +96,25 @@ def _match_courses(
     courses: dict[str, str],
     original_name: str,
     source_chat: str,
-    text_1500: str,
+    text_250: str,
 ) -> tuple[str, str] | None:
-    """Check course codes against (a) original filename, (b) source chat, (c) first 1500 chars."""
+    """Check course codes against filename, source chat, and first 250 chars; skip if 2+ subjects match."""
     targets = [
         ("filename", original_name),
         ("chat", source_chat),
-        ("text", text_1500),
+        ("text", text_250),
     ]
+    matches_by_cat: dict[str, str] = {}
     for target_label, target_text in targets:
         if not target_text:
             continue
         for code, category in courses.items():
             if _code_pattern(code).search(target_text):
-                return category, f"course:{code} in {target_label}"
+                matches_by_cat.setdefault(category, f"course:{code} in {target_label}")
+
+    if len(matches_by_cat) == 1:
+        cat, reason = next(iter(matches_by_cat.items()))
+        return cat, reason
     return None
 
 
@@ -172,11 +202,11 @@ def classify_document(
 ) -> ClassResult:
     """Classify using exact course codes first, then combined Name/Title + AI scoring."""
     stem_topic = sanitize_topic(Path(original_name).stem)
-    text_1500 = (snippet or "")[:1500]
+    text_250 = (snippet or "")[:250]
     text_400 = (snippet or "")[:400]
 
-    # 1. Fast path: exact course code match (skip AI)
-    course_match = _match_courses(cfg.courses, original_name, source_chat, text_1500)
+    # 1. Fast path: exact course code match (skip AI; skip if 2+ subjects appear, e.g. timetables)
+    course_match = _match_courses(cfg.courses, original_name, source_chat, text_250)
     if course_match:
         cat, reason = course_match
         if cat not in cfg.categories:

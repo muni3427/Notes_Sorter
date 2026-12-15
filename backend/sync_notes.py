@@ -16,29 +16,43 @@ except ImportError:
 FETCH_MARKER = "FETCH_RESULT_JSON:"
 
 
-def _load_sync_state(state_file: Path) -> dict[str, int]:
+def _load_sync_state(state_file: Path) -> tuple[dict[str, int], dict[str, int]]:
     if not state_file.exists():
-        return {}
+        return {}, {}
     try:
         raw = json.loads(state_file.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             src = raw.get("chats") if isinstance(raw.get("chats"), dict) else raw
-            return {
+            chats = {
                 str(k): int(v)
                 for k, v in src.items()
                 if isinstance(v, (int, float))
             }
+            raw_retries = raw.get("retries") if isinstance(raw.get("retries"), dict) else {}
+            retries = {
+                str(k): int(v)
+                for k, v in raw_retries.items()
+                if isinstance(v, (int, float)) and int(v) > 0
+            }
+            return chats, retries
     except Exception:
         pass
-    return {}
+    return {}, {}
 
 
-def _save_sync_state(state_file: Path, merged_chats: dict[str, int]) -> None:
+def _save_sync_state(
+    state_file: Path,
+    merged_chats: dict[str, int],
+    retries: dict[str, int] | None = None,
+) -> None:
     tmp_path = state_file.with_name(f"{state_file.name}.tmp")
+    payload: dict[str, object] = {"chats": merged_chats}
+    if retries:
+        payload["retries"] = retries
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp_path.write_text(
-            json.dumps({"chats": merged_chats}, indent=2),
+            json.dumps(payload, indent=2),
             encoding="utf-8",
         )
         os.replace(str(tmp_path), str(state_file))
@@ -226,12 +240,22 @@ def _run_sync_locked(cfg: object, project_root: Path, fetcher_script: Path) -> i
             print("[INFO] No pending files in WA_Inbox to sort.")
         return return_code
 
-    if fetch_result and isinstance(fetch_result.get("chats"), dict):
-        state = _load_sync_state(cfg.state_file)
-        for chat_id, ts in fetch_result["chats"].items():
-            if isinstance(ts, (int, float)):
-                state[chat_id] = max(state.get(chat_id, 0), int(ts))
-        _save_sync_state(cfg.state_file, state)
+    if fetch_result:
+        chats_update = fetch_result.get("chats")
+        retries_update = fetch_result.get("retries")
+        if isinstance(chats_update, dict) or isinstance(retries_update, dict):
+            state, retries = _load_sync_state(cfg.state_file)
+            if isinstance(chats_update, dict):
+                for chat_id, ts in chats_update.items():
+                    if isinstance(ts, (int, float)):
+                        state[chat_id] = max(state.get(chat_id, 0), int(ts))
+            if isinstance(retries_update, dict):
+                retries = {
+                    str(k): int(v)
+                    for k, v in retries_update.items()
+                    if isinstance(v, (int, float)) and int(v) > 0
+                }
+            _save_sync_state(cfg.state_file, state, retries)
 
     downloaded = fetch_result.get("downloaded", 0) if fetch_result else 0
     expired = fetch_result.get("expired", 0) if fetch_result else 0

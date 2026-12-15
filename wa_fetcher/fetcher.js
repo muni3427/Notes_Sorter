@@ -12,6 +12,7 @@ const MAX_FETCH_LIMIT = 1000;
 const DOWNLOAD_TIMEOUT_MS = 60000;
 const DOWNLOAD_SLEEP_MS = 500;
 const READY_SYNC_WAIT_MS = 30000;
+const MAX_DOWNLOAD_RETRIES = 3;
 const ALLOWED_EXT_REGEX = /\.(pdf|pptx|docx)$/i;
 
 /**
@@ -122,6 +123,32 @@ function loadStateFile(stateFilePath) {
 }
 
 /**
+ * Loads per-message retry counts from the state file if present.
+ * @param {string} stateFilePath
+ * @returns {Record<string, number>}
+ */
+function loadRetryState(stateFilePath) {
+  if (!fs.existsSync(stateFilePath)) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(stateFilePath, 'utf8').trim() || '{}');
+    if (!parsed || typeof parsed !== 'object' || !parsed.retries || typeof parsed.retries !== 'object') {
+      return {};
+    }
+    const result = {};
+    for (const [msgId, count] of Object.entries(parsed.retries)) {
+      if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+        result[msgId] = Math.floor(count);
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+/**
  * Strips Windows-disallowed filename characters (\ / : * ? " < > |).
  * @param {string} name
  * @param {string} [fallback='unknown']
@@ -206,6 +233,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
   const sleepMs = options.sleepMs !== undefined ? options.sleepMs : DOWNLOAD_SLEEP_MS;
   const downloadTimeoutMs =
     options.downloadTimeoutMs !== undefined ? options.downloadTimeoutMs : DOWNLOAD_TIMEOUT_MS;
+  const retryCounts = { ...(options.retryState || {}) };
 
   fs.mkdirSync(inboxDir, { recursive: true });
 
@@ -232,11 +260,8 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
 
     const chatTs = typeof chat.timestamp === 'number' ? chat.timestamp : 0;
 
-    if (chat.pinned) {
-      if (chatTs < chatCutoff) {
-        continue;
-      }
-    } else if (chatTs < globalCutoff) {
+    // Apply 3-day globalCutoff only to brand-new chats; known chats use their own chatCutoff
+    if (savedTs === null && chatTs < globalCutoff) {
       continue;
     }
 
@@ -277,24 +302,47 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
         continue;
       }
 
+      const msgId =
+        msg.id && msg.id._serialized
+          ? msg.id._serialized
+          : `${chatId}:${msg.timestamp}:${rawFilename}`;
+
+      if ((retryCounts[msgId] || 0) >= MAX_DOWNLOAD_RETRIES) {
+        continue;
+      }
+
+      const recordFailure = (label, reasonText, isExpired) => {
+        const nextCount = (retryCounts[msgId] || 0) + 1;
+        retryCounts[msgId] = nextCount;
+        if (isExpired) {
+          expired += 1;
+          chatExpired += 1;
+        } else {
+          failed += 1;
+          chatFailed += 1;
+        }
+        if (nextCount >= MAX_DOWNLOAD_RETRIES) {
+          console.log(
+            `[SKIPPED_PERMANENT] ${rawFilename} (failed ${nextCount} times: ${reasonText}; won't block future syncs)`,
+          );
+        } else {
+          console.log(
+            `[${label}] ${chatId} ${rawFilename} (attempt ${nextCount}/${MAX_DOWNLOAD_RETRIES}: ${reasonText})`,
+          );
+          if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
+        }
+      };
+
       let media;
       try {
         media = await downloadMediaWithTimeout(msg, downloadTimeoutMs);
       } catch (err) {
-        console.log(
-          `[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (${err && err.message ? err.message : err})`,
-        );
-        expired += 1;
-        chatExpired += 1;
-        if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
+        recordFailure('SKIPPED_EXPIRED', err && err.message ? err.message : String(err), true);
         continue;
       }
 
       if (!media || !media.data) {
-        console.log(`[SKIPPED_EXPIRED] ${chatId} ${rawFilename} (media undefined)`);
-        expired += 1;
-        chatExpired += 1;
-        if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
+        recordFailure('SKIPPED_EXPIRED', 'media undefined', true);
         continue;
       }
 
@@ -304,15 +352,15 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
 
       try {
         fs.writeFileSync(outputPath, Buffer.from(media.data, 'base64'));
+        delete retryCounts[msgId];
         downloaded += 1;
         chatDownloaded += 1;
       } catch (writeErr) {
-        console.log(
-          `[DOWNLOAD FAILED] ${rawFilename}: ${writeErr && writeErr.message ? writeErr.message : writeErr}`,
+        recordFailure(
+          'DOWNLOAD FAILED',
+          writeErr && writeErr.message ? writeErr.message : String(writeErr),
+          false,
         );
-        failed += 1;
-        chatFailed += 1;
-        if (msg.timestamp < earliestFailureTs) earliestFailureTs = msg.timestamp;
         continue;
       }
 
@@ -326,14 +374,17 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
         chatTimestamps[chatId] = newestTs;
       }
     } else {
-      const safeCheckpoint =
-        earliestFailureTs !== Infinity ? Math.max(0, earliestFailureTs - 1) : 0;
-      if (safeCheckpoint > (savedTs || 0)) {
-        chatTimestamps[chatId] = safeCheckpoint;
+      if (earliestFailureTs !== Infinity) {
+        const safeCheckpoint = Math.max(0, earliestFailureTs - 1);
+        if (safeCheckpoint > (savedTs || 0)) {
+          chatTimestamps[chatId] = safeCheckpoint;
+        }
+        console.log(
+          `[WARN] ${safeChat}: keeping checkpoint before failed/expired download so it can retry next run.`,
+        );
+      } else if (newestTs > 0) {
+        chatTimestamps[chatId] = newestTs;
       }
-      console.log(
-        `[WARN] ${safeChat}: keeping checkpoint before failed/expired download so it can retry next run.`,
-      );
     }
 
     if (chatDownloaded > 0 || chatExpired > 0 || chatFailed > 0) {
@@ -350,6 +401,7 @@ async function syncChats(client, globalCutoff, perChatState, options = {}) {
     expired,
     failed,
     chats: chatTimestamps,
+    retries: retryCounts,
   };
 }
 
@@ -485,6 +537,7 @@ async function main() {
   try {
     const { globalCutoff, stateFile } = parseArgs(process.argv.slice(2));
     const perChatState = loadStateFile(stateFile);
+    const retryState = loadRetryState(stateFile);
     const executablePath = resolveExecutablePath();
     if (!executablePath) {
       throw new Error('No Chrome or Microsoft Edge executable found.');
@@ -536,7 +589,7 @@ async function main() {
           console.log(
             `[SYNC] Scanning chats (new chats from ${formatLocalTs(globalCutoff)}, known chats from saved_time - 2h)...`,
           );
-          const result = await syncChats(client, globalCutoff, perChatState);
+          const result = await syncChats(client, globalCutoff, perChatState, { retryState });
           if (result.downloaded === 0 && result.expired === 0 && result.failed === 0) {
             console.log(
               '[SYNC] No new documents (.pdf, .pptx, .docx) found in WhatsApp chats since last sync.',
@@ -593,6 +646,7 @@ if (require.main === module) {
 module.exports = {
   parseArgs,
   loadStateFile,
+  loadRetryState,
   sanitizeName,
   fetchMessagesForChat,
   downloadMediaWithTimeout,

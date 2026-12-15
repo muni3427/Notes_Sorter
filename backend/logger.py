@@ -44,7 +44,19 @@ class NotesLogger:
             encoding="utf-8",
         )
 
-    def _style_and_save(self, wb: openpyxl.Workbook, ws: Any) -> None:
+    def is_writable(self) -> bool:
+        """Return False if notes_log.xlsx exists and is currently locked (e.g., open in Excel)."""
+        if not self.xlsx_path.exists():
+            return True
+        try:
+            with self.xlsx_path.open("r+b"):
+                return True
+        except PermissionError:
+            return False
+        except OSError:
+            return True
+
+    def _style_and_save(self, wb: openpyxl.Workbook, ws: Any) -> bool:
         """Apply bold header, frozen top row, auto-fit column widths (max 60), and save."""
         for col_idx in range(1, len(LOG_COLUMNS) + 1):
             ws.cell(row=1, column=col_idx).font = Font(bold=True)
@@ -63,8 +75,10 @@ class NotesLogger:
         try:
             self.vault_dir.mkdir(parents=True, exist_ok=True)
             wb.save(str(self.xlsx_path))
+            return True
         except PermissionError:
             print("[WARN] notes_log.xlsx is open in Excel, skipped saving. Close Excel and retry.")
+            return False
 
     def _load_or_create_workbook(self) -> tuple[openpyxl.Workbook, Any]:
         """Load existing notes_log.xlsx (migrating columns if needed) or create a new one."""
@@ -143,17 +157,19 @@ class NotesLogger:
                 hashes.add(sha)
         return hashes
 
-    def append_row(self, row_dict: dict[str, Any]) -> None:
-        """Append one row to notes_log.xlsx, record SHA-256 internally, and save."""
+    def append_row(self, row_dict: dict[str, Any]) -> bool:
+        """Append one row to notes_log.xlsx, then record SHA-256 internally only if save succeeded."""
+        wb, ws = self._load_or_create_workbook()
+        ws.append([row_dict.get(col, "") for col in LOG_COLUMNS])
+        if not self._style_and_save(wb, ws):
+            return False
         sha = str(row_dict.get("SHA-256") or "").strip()
         if sha:
             hashes = self._load_index_hashes()
             if sha not in hashes:
                 hashes.add(sha)
                 self._save_index_hashes(hashes)
-        wb, ws = self._load_or_create_workbook()
-        ws.append([row_dict.get(col, "") for col in LOG_COLUMNS])
-        self._style_and_save(wb, ws)
+        return True
 
     def update_row_by_hash(self, sha256: str, updates: dict[str, Any]) -> bool:
         """Update an existing row matching sha256 in place. Never adds rows."""
