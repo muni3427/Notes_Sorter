@@ -202,8 +202,9 @@ def classify_document(
 ) -> ClassResult:
     """Classify using exact course codes first, then combined Name/Title + AI scoring."""
     stem_topic = sanitize_topic(Path(original_name).stem)
-    text_250 = (snippet or "")[:250]
-    text_400 = (snippet or "")[:400]
+    text_1500 = (snippet or "")[:1500]
+    text_250 = text_1500[:250]
+    text_400 = text_1500[:400]
 
     # 1. Fast path: exact course code match (skip AI; skip if 2+ subjects appear, e.g. timetables)
     course_match = _match_courses(cfg.courses, original_name, source_chat, text_250)
