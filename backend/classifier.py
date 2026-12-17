@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -50,12 +54,64 @@ def unload_model(model: str) -> None:
         pass
 
 
+def _find_ollama_executable() -> str | None:
+    exe = shutil.which("ollama")
+    if exe:
+        return exe
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidate = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+            if candidate.exists():
+                return str(candidate)
+    return None
+
+
+def _start_ollama_server(timeout_s: float = 10.0) -> bool:
+    exe = _find_ollama_executable()
+    if not exe:
+        return False
+
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+
+    try:
+        subprocess.Popen([exe, "serve"], **kwargs)
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        try:
+            ollama.list()
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def check_ollama_ready(model: str) -> tuple[bool, str]:
-    """Verify Ollama is reachable and the configured model is installed locally."""
+    """Verify Ollama is reachable (starting it if needed) and the configured model is installed."""
     try:
         listing = ollama.list()
-    except Exception as exc:
-        return False, f"Ollama is not reachable ({exc})."
+    except Exception as first_exc:
+        print("[INFO] Ollama is not running. Starting Ollama in the background...")
+        if _start_ollama_server():
+            try:
+                listing = ollama.list()
+            except Exception as exc:
+                return False, f"Ollama is not reachable ({exc})."
+        else:
+            return False, f"Ollama is not reachable ({first_exc})."
 
     raw_models = getattr(listing, "models", None)
     if raw_models is None and isinstance(listing, dict):
